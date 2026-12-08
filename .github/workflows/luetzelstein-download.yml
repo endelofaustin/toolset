@@ -1,0 +1,115 @@
+name: Lützelstein archival download
+on:
+  push:
+    branches:
+      - archive/luetzelstein-download-20261208
+    paths:
+      - .github/workflows/luetzelstein-download.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Query APERTUS and retrieve original PDFs
+        shell: bash
+        run: |
+          mkdir -p archive-output
+          getent hosts apertus.rlp.de || true
+          curl -L --max-time 30 -sS https://apertus.rlp.de/lha.php -o archive-output/lha.html || true
+          python3 -u - <<'PY'
+          import csv, html, re, time, urllib.request, urllib.parse
+          from pathlib import Path
+          base = 'https://apertus.rlp.de/'
+          out = Path('archive-output')
+          targets = {6270:'Forst- und Jagdsachen',6288:'Annahme und Bezahlung',6275:'Zehnt- und Steuersachen',6287:'Rechnungswesen',6286:'Rentei',6267:'Verschiedene',6272:'Beschwerden',6273:'Todesfallgebühren',6289:'Dienstbestellung der Amtleute',6290:'Amtsschreiber',6291:'Amtsschreiber',6292:'Amtsschreiber'}
+          last = 0
+          def request(path, data=None):
+              global last
+              url = urllib.parse.urljoin(base,path)
+              if urllib.parse.urlsplit(url).hostname != 'apertus.rlp.de':
+                  raise ValueError('unexpected host')
+              time.sleep(max(0, 3-(time.monotonic()-last)))
+              last=time.monotonic()
+              return urllib.request.urlopen(urllib.request.Request(url, data=urllib.parse.urlencode(data).encode() if data is not None else None, headers={'User-Agent':'Personal genealogy research; Speyer B2','Referer':base}),timeout=90)
+          def fetch(path,data=None):
+              with request(path,data) as r:
+                  return r.read().decode(r.headers.get_content_charset() or 'iso-8859-1','replace')
+          def plain(s):
+              return ' '.join(html.unescape(re.sub(r'<[^>]+>',' ',s)).split())
+          guid_rx=r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+          codes=[]
+          for p in ['lha.php','index.php','lha.js','shome.php?EXT=2&ROWS=25']:
+              try:
+                  s=fetch(p)
+                  (out/(p.split('?')[0]+'.txt')).write_text(s,encoding='utf-8')
+                  for m in re.finditer(r'<option[^>]*value\s*=\s*["\']?([^"\'\s>]+)["\']?[^>]*>([^<]*)',s,re.I):
+                      if 'speyer' in m.group(2).lower(): codes.append(m.group(1))
+                  for m in re.finditer(r'.{0,100}Speyer.{0,100}',s,re.I):
+                      print('Speyer context:',m.group(0)[:200])
+              except Exception as e: print(p,e)
+          codes=list(dict.fromkeys(codes+['LASp','LASP','SP','Lasp','']))
+          print('Archive selector candidates:',codes)
+          def search(n,code,fonds,q):
+              f=dict(archiv=code,panel='VE',panelID='1',query=q,bestand=fonds,nummer=str(n) if fonds else '',unum='',zusatz='',range='',range2='',doc='',start='0',rows='50',thema='')
+              return fetch('queryOneExt.php',f)
+          def find_match(s,n):
+              for block in re.split(r'<div\b[^>]*class=["\']thead["\'][^>]*>',s,flags=re.I)[1:]:
+                  t=plain(block)
+                  m=re.search(r'value\s*=\s*["\']('+guid_rx+r')["\']',block,re.I)
+                  if m and 'speyer' in t.lower() and re.search(r'\bB\s*2\s+(?:Nr\.?|Nummer)\s*'+str(n)+r'\b',t,re.I):
+                      return m.group(1),t[:600]
+              return None
+          known=None
+          with (out/'manifest.csv').open('w',newline='',encoding='utf-8') as f:
+              w=csv.writer(f);w.writerow(['number','status','permalink','pdf_url','details'])
+              for n,title in targets.items():
+                  print('Searching',n,title)
+                  status='not downloaded';link='';url='';detail=''
+                  try:
+                      # Prefer the exact signature. If selectors fail, search the full title.
+                      attempts=([(known,'B 2','')] if known is not None else [])+[(c,b,'') for c in codes for b in ['B 2','B2']]+[(c,'','+AND+'.join(title.split())) for c in codes]
+                      match=None
+                      for i,(code,fonds,q) in enumerate(dict.fromkeys(attempts)):
+                          if i>=20: break
+                          try:
+                              s=search(n,code,fonds,q)
+                              (out/f'{n}_search_{i}.html').write_text(s,encoding='utf-8')
+                              match=find_match(s,n)
+                              if match:
+                                  known=code; break
+                          except Exception as e: print('search error',code,fonds,e)
+                      if not match:
+                          raise ValueError('No verified Speyer match; inspect captured catalogue responses')
+                      guid,detail=match
+                      link=base+'index.php?PLINK=1&ID='+guid
+                      unit=fetch('vz_php.php',{'GUID':guid,'FLAG':'2','NR':'0','NRMAX':'0'})
+                      (out/f'{n}_unit.html').write_text(unit,encoding='utf-8')
+                      m=re.search(r'/Bild/[A-Za-z0-9_,.%+\-]+\.pdf',html.unescape(unit),re.I)
+                      if not m: raise ValueError('No PDF in record response')
+                      url=urllib.parse.urljoin(base,m.group(0))
+                      tmp=out/f'LASp_B2_{n}.partial'
+                      try:
+                          with request(url) as r,tmp.open('wb') as b:
+                              first=r.read(8)
+                              if not first.startswith(b'%PDF-'): raise ValueError('not a PDF')
+                              b.write(first)
+                              while chunk:=r.read(1024*1024): b.write(chunk)
+                          tmp.replace(out/f'LASp_B2_{n}.pdf')
+                      finally:
+                          if tmp.exists():tmp.unlink()
+                      status='downloaded'
+                  except Exception as e: detail += ' | '+str(e)
+                  w.writerow([n,status,link,url,detail]);f.flush()
+                  print(n,status,detail)
+          PY
+      - name: Upload manuscripts and diagnostic manifest
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: luetzelstein-b2-records
+          path: archive-output/
+          retention-days: 7
+          if-no-files-found: warn
