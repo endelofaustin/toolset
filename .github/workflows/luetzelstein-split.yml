@@ -1,0 +1,80 @@
+name: Split Lützelstein manuscript archive
+on:
+  push:
+    branches:
+      - archive/luetzelstein-download-20261208
+    paths:
+      - .github/workflows/luetzelstein-split.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+  actions: read
+jobs:
+  split:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: luetzelstein-b2-records
+          run-id: 48180712057
+          github-token: ${{ github.token }}
+          path: originals
+      - name: Inventory and split scans
+        run: |
+          python -m pip install --quiet pymupdf
+          mkdir -p samples batches
+          python -u - <<'PY'
+          from pathlib import Path
+          import fitz, json, shutil
+          import csv
+          root=Path('originals')
+          for p in root.rglob('manifest.csv'):
+              shutil.copy(p,'samples/manifest.csv')
+              print(p.read_text())
+          inv=[]
+          for p in sorted(root.rglob('*.pdf')):
+              with fitz.open(p) as doc:
+                  print(p.name, len(doc), p.stat().st_size, 'bytes')
+                  inv.append({'name':p.name,'pages':len(doc),'bytes':p.stat().st_size})
+                  out=Path('batches')/p.stem
+                  out.mkdir()
+                  for start in range(0,len(doc),30):
+                      with fitz.open() as part:
+                          part.insert_pdf(doc,from_page=start,to_page=min(start+29,len(doc)-1))
+                          part.save(out/f'{p.stem}_pages_{start+1:04d}-{min(start+30,len(doc)):04d}.pdf',garbage=3,deflate=True)
+                  with fitz.open() as part:
+                      part.insert_pdf(doc,from_page=0,to_page=min(7,len(doc)-1))
+                      part.save(Path('samples')/(p.stem+'_first8.pdf'),garbage=3,deflate=True)
+          Path('samples/inventory.json').write_text(json.dumps(inv,indent=2))
+          PY
+      - uses: actions/upload-artifact@v4
+        with:
+          name: manuscript-samples
+          path: samples/
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: B2-6275-page-batches
+          path: batches/LASp_B2_6275/
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: B2-6270-page-batches
+          path: batches/LASp_B2_6270/
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: B2-6290-page-batches
+          path: batches/LASp_B2_6290/
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: B2-6291-page-batches
+          path: batches/LASp_B2_6291/
+          retention-days: 7
+      - uses: actions/upload-artifact@v4
+        with:
+          name: B2-6292-page-batches
+          path: batches/LASp_B2_6292/
+          retention-days: 7
