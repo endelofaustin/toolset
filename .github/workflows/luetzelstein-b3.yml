@@ -1,0 +1,143 @@
+name: Lützelstein B3 account discovery
+on:
+  push:
+    branches:
+      - archive/luetzelstein-b3-20261209
+    paths:
+      - .github/workflows/luetzelstein-b3.yml
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  discover:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - name: Search public APERTUS catalogue and collect accounts
+        shell: bash
+        run: |
+          mkdir -p archive-output
+          python3 -u - <<'PY'
+          import csv, html, re, time, urllib.request, urllib.parse, hashlib, unicodedata
+          from pathlib import Path
+          base='https://apertus.rlp.de/'
+          out=Path('archive-output')
+          last=0
+          def request(path,data=None):
+              global last
+              url=urllib.parse.urljoin(base,path)
+              if urllib.parse.urlsplit(url).hostname!='apertus.rlp.de': raise ValueError('unexpected host')
+              time.sleep(max(0,3-(time.monotonic()-last)))
+              last=time.monotonic()
+              return urllib.request.urlopen(urllib.request.Request(url,data=urllib.parse.urlencode(data).encode() if data is not None else None,headers={'User-Agent':'Personal genealogy research; Speyer B3 accounts','Referer':base}),timeout=90)
+          def fetch(path,data=None):
+              with request(path,data) as r:
+                  return r.read().decode(r.headers.get_content_charset() or 'iso-8859-1','replace')
+          def plain(s):
+              return ' '.join(html.unescape(re.sub(r'<[^>]+>',' ',s)).split())
+          def norm(s):
+              return ''.join(c for c in unicodedata.normalize('NFKD',s.casefold()) if not unicodedata.combining(c))
+          guid_rx=r'[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}'
+          codes=[]
+          for p in ['lha.php','index.php','shome.php?EXT=2&ROWS=25']:
+              try:
+                  s=fetch(p)
+                  (out/(p.split('?')[0]+'.txt')).write_text(s,encoding='utf-8')
+                  for m in re.finditer(r'<option[^>]*value\s*=\s*["\']?([^"\'\s>]+)["\']?[^>]*>([^<]*)',s,re.I):
+                      if 'speyer' in m.group(2).lower(): codes.append(m.group(1))
+              except Exception as e: print(p,e)
+          codes=list(dict.fromkeys(codes+['LASp','LASP','SP','Lasp','']))
+          print('Archive codes',codes)
+          def search(code,fonds,q,start):
+              return fetch('queryOneExt.php',dict(archiv=code,panel='VE',panelID='1',query=q,bestand=fonds,nummer='',unum='',zusatz='',range='',range2='',doc='',start=str(start),rows='50',thema=''))
+          def blocks(s):
+              for block in re.split(r'<div\b[^>]*class=["\']thead["\'][^>]*>',s,flags=re.I)[1:]:
+                  t=plain(block)
+                  m=re.search(r'value\s*=\s*["\']('+guid_rx+r')["\']',block,re.I)
+                  if m: yield m.group(1),t[:2400]
+          seen={}
+          k=0
+          # Discover selector with the exact successful B2 signature as a control.
+          known=None
+          for code in codes:
+              try:
+                  f=dict(archiv=code,panel='VE',panelID='1',query='',bestand='B 2',nummer='6275',unum='',zusatz='',range='',range2='',doc='',start='0',rows='50',thema='')
+                  s=fetch('queryOneExt.php',f)
+                  (out/f'control_{k}.html').write_text(s,encoding='utf-8');k+=1
+                  if any('speyer' in t.lower() and re.search(r'\bB\s*2\s+(?:Nr\.?|Nummer)\s*6275\b',t,re.I) for g,t in blocks(s)):
+                      known=code; break
+              except Exception as e: print('control error',e)
+          print('Verified selector',repr(known))
+          queries=['Lützelstein','Lutzelstein','Luetzelstein','Lützelsteyn','Lützelstain','Lutz elstein','Lützelstein+AND+Rechnung','Renthey','Rentei','Renterei','Amtsrechnung','Kellereirechnung']
+          selectors=[known] if known is not None else codes
+          for code in selectors:
+              for fonds in ['B 3','B3','']:
+                  for q in queries if fonds else queries[:6]:
+                      previous=set()
+                      for page in range(10):
+                          try:
+                              s=search(code,fonds,q,page*50)
+                              (out/f'query_{k:04d}.html').write_text(s,encoding='utf-8');k+=1
+                              rows=list(blocks(s)); ids={g for g,t in rows}
+                              print('query',repr(code),fonds,q,page,'rows',len(rows))
+                              for g,t in rows:
+                                  n=norm(t)
+                                  if 'speyer' in n and re.search(r'\bB\s*3\s+(?:Nr\.?|Nummer)\s*\d+',t,re.I):
+                                      seen[g]=t
+                              if not rows or len(rows)<50 or ids==previous: break
+                              previous=ids
+                          except Exception as e: print('query error',e);break
+                  if fonds=='B 3' and seen: break
+              if seen: break
+          print('Unique B3 records',len(seen))
+          with (out/'catalogue.csv').open('w',encoding='utf-8',newline='') as f:
+              w=csv.writer(f);w.writerow(['guid','permalink','catalogue_text'])
+              for g,t in seen.items():w.writerow([g,base+'index.php?PLINK=1&ID='+g,t])
+          def score(t):
+              n=norm(t)
+              loc=bool(re.search(r'l[uü]tzelst|luetzelst|lutz elst|petite.pierre',n))
+              years=[int(y) for y in re.findall(r'\b(?:16|17)\d{2}\b',t)]
+              overlap=any(1680<=y<=1740 for y in years) or (len(years)>=2 and min(years)<=1712 and max(years)>=1686)
+              return (loc,overlap,any(1703<=y<=1711 for y in years))
+          selected=[(g,t) for g,t in sorted(seen.items(),key=lambda x:score(x[1]),reverse=True) if score(t)[0] and (score(t)[1] or not re.search(r'\b(?:16|17|18)\d{2}\b',t))][:25]
+          total=0
+          with (out/'manifest.csv').open('w',encoding='utf-8',newline='') as f:
+              w=csv.writer(f);w.writerow(['guid','status','permalink','pdf_url','sha256','bytes','details'])
+              for g,t in selected:
+                  link=base+'index.php?PLINK=1&ID='+g;url='';digest='';size=0;status='not downloaded'
+                  try:
+                      s=fetch('vz_php.php',{'GUID':g,'FLAG':'2','NR':'0','NRMAX':'0'})
+                      (out/f'{g}_unit.html').write_text(s,encoding='utf-8')
+                      m=re.search(r'/Bild/[A-Za-z0-9_,.%+\-]+\.pdf',html.unescape(s),re.I)
+                      if not m: raise ValueError('no public PDF in record response')
+                      if total>=800*1024*1024: raise ValueError('batch size limit reached')
+                      url=urllib.parse.urljoin(base,m.group(0))
+                      sig=re.search(r'\bB\s*3\s+(?:Nr\.?|Nummer)\s*(\d+)',t,re.I)
+                      name='LASp_B3_'+(sig.group(1) if sig else g)+'_'+g[:8]
+                      tmp=out/(name+'.partial')
+                      h=hashlib.sha256()
+                      try:
+                          with request(url) as r,tmp.open('wb') as b:
+                              first=r.read(8)
+                              if not first.startswith(b'%PDF-'):raise ValueError('not PDF')
+                              b.write(first);h.update(first);size=len(first)
+                              while chunk:=r.read(1024*1024):
+                                  size+=len(chunk)
+                                  if total+size>1000*1024*1024:raise ValueError('batch size limit')
+                                  b.write(chunk);h.update(chunk)
+                          tmp.replace(out/(name+'.pdf'));total+=size;digest=h.hexdigest();status='downloaded'
+                      finally:
+                          if tmp.exists():tmp.unlink()
+                  except Exception as e: t+=' | '+str(e)
+                  w.writerow([g,status,link,url,digest,size,t]);f.flush()
+                  print(status,t[:300],size)
+          print('Completed catalogue discovery; candidates',len(seen),'selected',len(selected),'PDF bytes',total)
+          PY
+      - name: Upload catalogue and manuscripts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: luetzelstein-b3-records
+          path: archive-output/
+          retention-days: 7
+          if-no-files-found: warn
